@@ -5,12 +5,32 @@ use std::time::Duration;
 
 const ARM_THREAD_STATE64: u32 = 6;
 const ARM_THREAD_STATE64_COUNT: u32 = 68;
+const TASK_DYLD_INFO: u32 = 17;
 const RTLD_NOW: c_int = 2;
 const VM_FLAGS_ANYWHERE: c_int = 1;
 const VM_PROT_READ: c_int = 1;
 const VM_PROT_EXECUTE: c_int = 4;
 const KERN_SUCCESS: i32 = 0;
 const STACK_SIZE: u64 = 0x10000;
+
+#[repr(C, packed(4))]
+#[derive(Default)]
+struct TaskDyldInfo {
+    all_image_info_addr: u64,
+    all_image_info_size: u64,
+    all_image_info_format: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DyldAllImageInfos {
+    version: u32,
+    info_array_count: u32,
+    info_array: u64,
+    notification: u64,
+    process_detached_from_shared_region: u8,
+    lib_system_initialized: u8,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -121,6 +141,33 @@ pub fn inject(pid: i32, path: &Path) -> Result<(), String> {
         let kr = libc::task_for_pid(mach_task_self(), pid, &mut task);
         if kr != KERN_SUCCESS {
             return Err(format!("task_for_pid({pid}) 失败：{}", mach_error(kr)));
+        }
+
+        loop {
+            let mut info = TaskDyldInfo::default();
+            let mut count = (size_of::<TaskDyldInfo>() / size_of::<i32>()) as u32;
+            let kr = libc::task_info(task, TASK_DYLD_INFO, (&raw mut info).cast(), &mut count);
+            let mut images = DyldAllImageInfos::default();
+            let mut read_size = 0;
+            let kr = if kr == KERN_SUCCESS && info.all_image_info_addr != 0 {
+                mach_vm_read_overwrite(
+                    task,
+                    info.all_image_info_addr,
+                    size_of::<DyldAllImageInfos>() as u64,
+                    (&raw mut images) as u64,
+                    &mut read_size,
+                )
+            } else {
+                kr
+            };
+            if kr != KERN_SUCCESS {
+                mach_port_deallocate(mach_task_self(), task);
+                return Err(format!("读取 dyld 初始化状态失败：{}", mach_error(kr)));
+            }
+            if images.lib_system_initialized != 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
 
         let dlopen = libc::dlsym(libc::RTLD_DEFAULT, c"dlopen".as_ptr());
